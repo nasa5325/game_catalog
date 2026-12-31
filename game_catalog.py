@@ -1,4 +1,4 @@
-"""Mega Drive game catalog, built with Tkinter and SQLite."""
+"""Sega game catalog, built with Tkinter and SQLite."""
 
 from __future__ import annotations
 
@@ -21,9 +21,11 @@ DB_PATH = Path(__file__).with_name("games.db")
 CSV_FIELDS = (
     ("title", "タイトル"),
     ("title_en", "英語タイトル"),
+    ("platform", "機種"),
     ("publisher", "発売元"),
     ("release_year", "発売年"),
-    ("region", "地域・型番"),
+    ("region", "地域"),
+    ("product_code", "型番"),
     ("genre", "ジャンル"),
     ("reader_race_rank", "読者レース順位"),
     ("reader_race_score", "読者レース全投票平均スコア"),
@@ -31,8 +33,15 @@ CSV_FIELDS = (
     ("notes", "メモ"),
 )
 GENRES = (
-    "A・ACT", "A・RPG", "ACT", "ADV", "ETC", "PIN", "PUZ", "QIZ", "RAC",
-    "RPG", "SHT", "SHT/SLG", "SLG", "SPT", "TAB", "VCS", "VIC",
+    "NOV", "A・RPG", "A-ADV", "ACT", "ACT+RPG", "ACT他", "ADV",
+    "ADV+ACT", "ADV+SLG", "A-PUZ", "A-RPG", "A-SHT", "EDU", "ETC",
+    "FREE", "MILCD", "MIL CD", "MOV", "PIN", "PUZ", "PUZ&ACT", "QIZ", "RAC",
+    "RAC+ADV", "RAC+RPG", "RAC+SHT", "RPG", "RPG+ADV", "SHT", "SLG",
+    "SLG&RPG", "SLG+ADV", "SLG+RPG", "SLG+TAB", "SPT", "SPT+RPG",
+    "S-RPG", "TAB", "TAB&ADV",
+)
+PLATFORM_OPTIONS = (
+    "メガドライブ", "スーパー32X", "セガサターン", "ドリームキャスト", "ゲームギア",
 )
 
 
@@ -45,9 +54,11 @@ class CatalogDB:
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 title TEXT NOT NULL,
                 title_en TEXT DEFAULT '',
+                platform TEXT DEFAULT '',
                 publisher TEXT DEFAULT '',
                 release_year TEXT DEFAULT '',
                 region TEXT DEFAULT '',
+                product_code TEXT DEFAULT '',
                 genre TEXT DEFAULT '',
                 reader_race_rank TEXT DEFAULT '',
                 reader_race_score TEXT DEFAULT '',
@@ -58,7 +69,7 @@ class CatalogDB:
         self.connection.execute(
             "CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
         )
-        # Add the field to catalogs created by earlier versions of the app.
+        # Add fields to catalogs created by earlier versions of the app.
         columns = {row[1] for row in self.connection.execute("PRAGMA table_info(games)")}
         if "reader_race_score" not in columns:
             self.connection.execute("ALTER TABLE games ADD COLUMN reader_race_score TEXT DEFAULT ''")
@@ -66,24 +77,32 @@ class CatalogDB:
             self.connection.execute("ALTER TABLE games ADD COLUMN reader_race_rank TEXT DEFAULT ''")
         if "image_path" not in columns:
             self.connection.execute("ALTER TABLE games ADD COLUMN image_path TEXT DEFAULT ''")
+        if "product_code" not in columns:
+            self.connection.execute("ALTER TABLE games ADD COLUMN product_code TEXT DEFAULT ''")
+        if "platform" not in columns:
+            self.connection.execute("ALTER TABLE games ADD COLUMN platform TEXT DEFAULT ''")
+            self.connection.execute(
+                "UPDATE games SET platform = 'メガドライブ' WHERE platform = ''"
+            )
         self.connection.commit()
 
-    def list_games(self, query: str = "", genre: str = "", year: str = "") -> list[sqlite3.Row]:
+    def list_games(self, query: str = "", genre: str = "", year: str = "", platform: str = "") -> list[sqlite3.Row]:
         pattern = f"%{query}%"
         return self.connection.execute(
             """SELECT * FROM games
                WHERE (title LIKE ? OR title_en LIKE ? OR publisher LIKE ?
-                     OR release_year LIKE ? OR region LIKE ? OR genre LIKE ?
+                     OR release_year LIKE ? OR region LIKE ? OR product_code LIKE ? OR platform LIKE ? OR genre LIKE ?
                      OR reader_race_rank LIKE ? OR reader_race_score LIKE ? OR notes LIKE ?)
                  AND (? = '' OR genre = ?)
                  AND (? = '' OR release_year = ?)
+                 AND (? = '' OR platform = ?)
                ORDER BY title COLLATE NOCASE, id""",
-            (pattern, pattern, pattern, pattern, pattern, pattern, pattern, pattern, pattern,
-             genre, genre, year, year),
+            (pattern, pattern, pattern, pattern, pattern, pattern, pattern, pattern, pattern, pattern, pattern,
+             genre, genre, year, year, platform, platform),
         ).fetchall()
 
     def save(self, values: dict[str, str], game_id: int | None = None) -> None:
-        fields = ("title", "title_en", "publisher", "release_year", "region", "genre", "reader_race_rank", "reader_race_score", "image_path", "notes")
+        fields = ("title", "title_en", "platform", "publisher", "release_year", "region", "product_code", "genre", "reader_race_rank", "reader_race_score", "image_path", "notes")
         if game_id is None:
             self.connection.execute(
                 f"INSERT INTO games ({', '.join(fields)}) VALUES ({', '.join('?' for _ in fields)})",
@@ -125,9 +144,11 @@ class GameDialog(tk.Toplevel):
     FIELDS = [
         ("title", "タイトル *"),
         ("title_en", "英語タイトル"),
+        ("platform", "機種"),
         ("publisher", "発売元"),
         ("release_year", "発売年"),
-        ("region", "地域 / 型番"),
+        ("region", "地域"),
+        ("product_code", "型番"),
         ("genre", "ジャンル"),
         ("reader_race_rank", "読者レース 順位"),
         ("reader_race_score", "読者レース 全投票平均スコア"),
@@ -154,14 +175,15 @@ class GameDialog(tk.Toplevel):
                 entry.grid(row=0, column=0, sticky="ew")
                 ttk.Button(image_frame, text="参照...", command=lambda e=entry: self._browse_image(e)).grid(row=0, column=1, padx=(6, 0))
                 ttk.Button(image_frame, text="解除", command=lambda e=entry: (e.delete(0, "end"))).grid(row=0, column=2, padx=(4, 0))
-            elif key == "genre":
-                entry = ttk.Combobox(frame, width=35, values=GENRES, state="readonly")
+            elif key in ("genre", "platform"):
+                values = GENRES if key == "genre" else PLATFORM_OPTIONS
+                entry = ttk.Combobox(frame, width=35, values=values, state="readonly")
                 entry.grid(row=row, column=1, sticky="ew", pady=5)
             else:
                 entry = ttk.Entry(frame, width=38)
                 entry.grid(row=row, column=1, sticky="ew", pady=5)
             if initial:
-                if key == "genre":
+                if key in ("genre", "platform"):
                     entry.set(initial[key] or "")
                 else:
                     entry.insert(0, initial[key] or "")
@@ -218,12 +240,15 @@ class GameDialog(tk.Toplevel):
 
 
 class GameCatalogApp(tk.Tk):
+    PAGE_SIZE = 50
     COLUMNS = (
         ("title", "タイトル", 240),
         ("title_en", "英語タイトル", 210),
+        ("platform", "機種", 110),
         ("publisher", "発売元", 140),
         ("release_year", "年", 65),
-        ("region", "地域 / 型番", 130),
+        ("region", "地域", 90),
+        ("product_code", "型番", 110),
         ("genre", "ジャンル", 110),
         ("reader_race_rank", "読者レース順位", 110),
         ("reader_race_score", "読者レース平均", 125),
@@ -233,12 +258,13 @@ class GameCatalogApp(tk.Tk):
     def __init__(self):
         super().__init__()
         self.db = CatalogDB()
-        self.title("メガドライブ ゲームカタログ")
+        self.title("セガゲームカタログ")
         self.geometry("1050x650")
         self.minsize(760, 450)
         self.sort_key = "title"
         self.sort_reverse = False
         self.search_committed = ""
+        self.current_page = 0
         self.available_columns = tuple(key for key, _label, _width in self.COLUMNS if key != "image_path")
         try:
             saved_columns = json.loads(self.db.get_setting("visible_columns") or "null")
@@ -261,7 +287,7 @@ class GameCatalogApp(tk.Tk):
         header = ttk.Frame(self, padding=(16, 14, 16, 8))
         header.grid(row=0, column=0, sticky="ew")
         header.columnconfigure(1, weight=1)
-        ttk.Label(header, text="メガドライブ ゲームカタログ", font=("Yu Gothic UI", 17, "bold")).grid(
+        ttk.Label(header, text="セガゲームカタログ", font=("Yu Gothic UI", 17, "bold")).grid(
             row=0, column=0, sticky="w", padx=(0, 20)
         )
         ttk.Label(header, text="検索").grid(row=0, column=1, sticky="w")
@@ -281,12 +307,23 @@ class GameCatalogApp(tk.Tk):
         self.genre_filter = tk.StringVar(value="すべて")
         self.genre_combo = ttk.Combobox(filters, textvariable=self.genre_filter, values=("すべて", *GENRES), state="readonly", width=12)
         self.genre_combo.pack(side="left", padx=(6, 16))
-        self.genre_combo.bind("<<ComboboxSelected>>", lambda _event: self.refresh())
+        self.genre_combo.bind("<<ComboboxSelected>>", lambda _event: self.refresh(reset_page=True))
+        ttk.Label(filters, text="機種").pack(side="left")
+        self.platform_filter = tk.StringVar(value="すべて")
+        self.platform_combo = ttk.Combobox(
+            filters,
+            textvariable=self.platform_filter,
+            values=("すべて", *PLATFORM_OPTIONS),
+            state="readonly",
+            width=14,
+        )
+        self.platform_combo.pack(side="left", padx=(6, 16))
+        self.platform_combo.bind("<<ComboboxSelected>>", lambda _event: self.refresh(reset_page=True))
         ttk.Label(filters, text="発売年").pack(side="left")
         self.year_filter = tk.StringVar(value="すべて")
         self.year_combo = ttk.Combobox(filters, textvariable=self.year_filter, values=("すべて",), state="readonly", width=12)
         self.year_combo.pack(side="left", padx=(6, 0))
-        self.year_combo.bind("<<ComboboxSelected>>", lambda _event: self.refresh())
+        self.year_combo.bind("<<ComboboxSelected>>", lambda _event: self.refresh(reset_page=True))
         ttk.Button(filters, text="表示列...", command=self.choose_columns).pack(side="right")
 
         body = ttk.Frame(self, padding=(16, 0, 16, 12))
@@ -319,8 +356,17 @@ class GameCatalogApp(tk.Tk):
         self.card_inner.bind("<Configure>", lambda _event: self.card_canvas.configure(scrollregion=self.card_canvas.bbox("all")))
         self.card_canvas.bind("<Configure>", lambda event: self.card_canvas.itemconfigure(self.card_window, width=event.width))
 
+        pagination = ttk.Frame(body)
+        pagination.grid(row=1, column=0, pady=(8, 0))
+        self.previous_button = ttk.Button(pagination, text="前へ", command=lambda: self._change_page(-1))
+        self.previous_button.pack(side="left")
+        self.page_label = ttk.Label(pagination)
+        self.page_label.pack(side="left", padx=12)
+        self.next_button = ttk.Button(pagination, text="次へ", command=lambda: self._change_page(1))
+        self.next_button.pack(side="left")
+
         details = ttk.LabelFrame(body, text="作品メモ", padding=10)
-        details.grid(row=1, column=0, sticky="ew", pady=(10, 0))
+        details.grid(row=2, column=0, sticky="ew", pady=(10, 0))
         details.columnconfigure(0, weight=1)
         self.detail_text = tk.Text(details, height=3, wrap="word", state="disabled", relief="flat", background=self.cget("background"))
         self.detail_text.grid(row=0, column=0, sticky="ew")
@@ -332,36 +378,60 @@ class GameCatalogApp(tk.Tk):
         ttk.Button(footer, text="削除", command=self.delete_game).pack(side="right", padx=(8, 0))
         ttk.Button(footer, text="編集", command=self.edit_game).pack(side="right", padx=(8, 0))
         ttk.Button(footer, text="CSV一括登録", command=self.import_csv).pack(side="right", padx=(8, 0))
+        ttk.Button(footer, text="CSVエクスポート", command=self.export_csv).pack(side="right", padx=(8, 0))
         ttk.Button(footer, text="CSVテンプレート", command=self.export_csv_template).pack(side="right", padx=(8, 0))
         ttk.Button(footer, text="ゲームを追加", command=self.add_game).pack(side="right")
         self.bind("<Control-n>", lambda _event: self.add_game())
         self.bind("<Control-f>", lambda _event: search.focus_set())
 
-    def refresh(self) -> None:
+    def refresh(self, reset_page: bool = False) -> None:
         selected = self.tree.selection()[0] if self.tree.selection() else None
         self.tree.delete(*self.tree.get_children())
-        rows = self.db.list_games(
-            self.search_committed,
-            "" if self.genre_filter.get() == "すべて" else self.genre_filter.get(),
-            "" if self.year_filter.get() == "すべて" else self.year_filter.get(),
-        )
-        self._update_year_filter()
-        populated = [game for game in rows if (game[self.sort_key] or "").strip()]
-        empty = [game for game in rows if not (game[self.sort_key] or "").strip()]
-        populated.sort(key=lambda game: self._sort_value(self.sort_key, game[self.sort_key]), reverse=self.sort_reverse)
-        rows = populated + empty
-        for game in rows:
+        rows = self._visible_games()
+        page_count = (len(rows) + self.PAGE_SIZE - 1) // self.PAGE_SIZE
+        previous_page = self.current_page
+        if reset_page:
+            self.current_page = 0
+        self.current_page = min(max(self.current_page, 0), max(page_count - 1, 0))
+        start = self.current_page * self.PAGE_SIZE
+        page_rows = rows[start:start + self.PAGE_SIZE]
+        for game in page_rows:
             self.tree.insert("", "end", iid=str(game["id"]), values=tuple(game[c[0]] or "" for c in self.COLUMNS))
-        self._render_cards(rows)
+        self._render_cards(page_rows)
         self.count_label.configure(text=f"{len(rows)} 件")
+        self.page_label.configure(text=f"{self.current_page + 1 if page_count else 0} / {page_count} ページ")
+        self.previous_button.configure(state="normal" if self.current_page > 0 else "disabled")
+        self.next_button.configure(state="normal" if self.current_page + 1 < page_count else "disabled")
+        if reset_page or self.current_page != previous_page:
+            self.tree.yview_moveto(0)
+            self.card_canvas.yview_moveto(0)
         if selected and self.tree.exists(selected):
             self.tree.selection_set(selected)
         else:
             self._set_detail("")
 
+    def _change_page(self, offset: int) -> None:
+        self.current_page += offset
+        self.tree.yview_moveto(0)
+        self.card_canvas.yview_moveto(0)
+        self.refresh()
+
+    def _visible_games(self) -> list[sqlite3.Row]:
+        rows = self.db.list_games(
+            self.search_committed,
+            "" if self.genre_filter.get() == "すべて" else self.genre_filter.get(),
+            "" if self.year_filter.get() == "すべて" else self.year_filter.get(),
+            "" if self.platform_filter.get() == "すべて" else self.platform_filter.get(),
+        )
+        self._update_year_filter()
+        populated = [game for game in rows if (game[self.sort_key] or "").strip()]
+        empty = [game for game in rows if not (game[self.sort_key] or "").strip()]
+        populated.sort(key=lambda game: self._sort_value(self.sort_key, game[self.sort_key]), reverse=self.sort_reverse)
+        return populated + empty
+
     def run_search(self) -> None:
         self.search_committed = self.search_var.get().strip()
-        self.refresh()
+        self.refresh(reset_page=True)
 
     @staticmethod
     def _sort_value(key: str, value: str):
@@ -388,7 +458,7 @@ class GameCatalogApp(tk.Tk):
             if column == self.sort_key:
                 heading += " ▼" if self.sort_reverse else " ▲"
             self.tree.heading(column, text=heading)
-        self.refresh()
+        self.refresh(reset_page=True)
 
     def choose_columns(self) -> None:
         dialog = tk.Toplevel(self)
@@ -471,6 +541,8 @@ class GameCatalogApp(tk.Tk):
             subtitle = " / ".join(x for x in (game["title_en"], game["release_year"]) if x)
             if subtitle:
                 ttk.Label(card, text=subtitle, wraplength=185, justify="center").pack(fill="x", pady=(2, 0))
+            if game["platform"]:
+                ttk.Label(card, text=game["platform"], wraplength=185, justify="center").pack(fill="x", pady=(2, 0))
             race = "  ".join(x for x in (
                 f"順位 {game['reader_race_rank']}位" if game["reader_race_rank"] else "",
                 f"平均 {game['reader_race_score']}" if game["reader_race_score"] else "",
@@ -538,10 +610,35 @@ class GameCatalogApp(tk.Tk):
             with open(path, "w", newline="", encoding="utf-8-sig") as file:
                 writer = csv.writer(file)
                 writer.writerow([label for _key, label in CSV_FIELDS])
-                writer.writerow(["サンプルタイトル", "Sample Game", "セガ", "1990", "日本", "ACT", "1", "6.2934", "", "サンプル行。登録前に削除してください"])
+                writer.writerow(["サンプルタイトル", "Sample Game", "メガドライブ", "セガ", "1990", "日本", "", "ACT", "1", "6.2934", "", "サンプル行。登録前に削除してください"])
             messagebox.showinfo("保存しました", "CSVテンプレートを保存しました。サンプル行を置き換えてご利用ください。", parent=self)
         except OSError as error:
             messagebox.showerror("保存できません", str(error), parent=self)
+
+    def export_csv(self) -> None:
+        path = filedialog.asksaveasfilename(
+            parent=self,
+            title="CSVをエクスポート",
+            defaultextension=".csv",
+            initialfile="game_catalog_export.csv",
+            filetypes=[("CSVファイル", "*.csv")],
+        )
+        if not path:
+            return
+        games = self._visible_games()
+        try:
+            with open(path, "w", newline="", encoding="utf-8-sig") as file:
+                writer = csv.DictWriter(file, fieldnames=[label for _key, label in CSV_FIELDS])
+                writer.writeheader()
+                for game in games:
+                    writer.writerow({
+                        label: game[key] or ""
+                        for key, label in CSV_FIELDS
+                    })
+        except (OSError, csv.Error) as error:
+            messagebox.showerror("保存できません", f"CSVを保存できませんでした。\n{error}", parent=self)
+            return
+        messagebox.showinfo("エクスポートしました", f"{len(games)}件をCSVに保存しました。", parent=self)
 
     def import_csv(self) -> None:
         path = filedialog.askopenfilename(
@@ -598,6 +695,9 @@ class GameCatalogApp(tk.Tk):
                 continue
             if game["genre"] and game["genre"] not in GENRES:
                 errors.append(f"{line}行目: ジャンル「{game['genre']}」は選択肢にありません")
+                continue
+            if game["platform"] and game["platform"] not in PLATFORM_OPTIONS:
+                errors.append(f"{line}行目: 機種「{game['platform']}」は選択肢にありません")
                 continue
             image_path = game["image_path"]
             if image_path and not Path(image_path).is_absolute():
