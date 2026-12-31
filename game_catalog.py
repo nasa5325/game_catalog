@@ -45,6 +45,18 @@ PLATFORM_OPTIONS = (
 )
 
 
+def validate_csv_game(game: dict[str, str]) -> str | None:
+    score = game["reader_race_score"]
+    if score and not re.fullmatch(r"[0-9](?:\.[0-9]{1,4})?", score):
+        return "スコアは整数または小数点以下1〜4桁、最大9.9999で入力してください"
+    rank = game["reader_race_rank"]
+    if rank and (not rank.isdecimal() or int(rank) < 1):
+        return "順位は1以上の整数で入力してください"
+    if game["genre"] and game["genre"] not in GENRES:
+        return f"ジャンル「{game['genre']}」は選択肢にありません"
+    return None
+
+
 class CatalogDB:
     def __init__(self, path: Path = DB_PATH):
         self.connection = sqlite3.connect(path)
@@ -122,6 +134,43 @@ class CatalogDB:
                 f"INSERT INTO games ({', '.join(fields)}) VALUES ({', '.join('?' for _ in fields)})",
                 [tuple(game[field] for field in fields) for game in games],
             )
+
+    def update_or_insert_many(self, games: list[tuple[int, dict[str, str]]]) -> tuple[int, int, int]:
+        fields = tuple(key for key, _label in CSV_FIELDS)
+        updated = inserted = unchanged = 0
+        with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
+            seen: dict[tuple[str, str], int] = {}
+            for line, game in games:
+                key = (game["title"], game["platform"])
+                if key in seen:
+                    raise ValueError(f"{line}行目: タイトルと機種が{seen[key]}行目と重複しています")
+                seen[key] = line
+                matches = self.connection.execute(
+                    "SELECT id FROM games WHERE title = ? AND platform = ?", key
+                ).fetchall()
+                if len(matches) > 1:
+                    raise ValueError(f"{line}行目: 同じタイトルと機種の作品が複数登録されています")
+                if matches:
+                    update_fields = [field for field in ("publisher", "release_year") if game[field]]
+                    if update_fields:
+                        self.connection.execute(
+                            f"UPDATE games SET {', '.join(f'{field} = ?' for field in update_fields)} WHERE id = ?",
+                            (*[game[field] for field in update_fields], matches[0]["id"]),
+                        )
+                        updated += 1
+                    else:
+                        unchanged += 1
+                else:
+                    error = validate_csv_game(game)
+                    if error:
+                        raise ValueError(f"{line}行目: {error}")
+                    self.connection.execute(
+                        f"INSERT INTO games ({', '.join(fields)}) VALUES ({', '.join('?' for _ in fields)})",
+                        tuple(game[field] for field in fields),
+                    )
+                    inserted += 1
+        return updated, inserted, unchanged
 
     def delete(self, game_id: int) -> None:
         self.connection.execute("DELETE FROM games WHERE id = ?", (game_id,))
@@ -265,6 +314,8 @@ class GameCatalogApp(tk.Tk):
         self.sort_reverse = False
         self.search_committed = ""
         self.current_page = 0
+        self.page_games: list[sqlite3.Row] = []
+        self.card_columns = 0
         self.available_columns = tuple(key for key, _label, _width in self.COLUMNS if key != "image_path")
         try:
             saved_columns = json.loads(self.db.get_setting("visible_columns") or "null")
@@ -354,7 +405,7 @@ class GameCatalogApp(tk.Tk):
         self.card_inner = ttk.Frame(self.card_canvas, padding=8)
         self.card_window = self.card_canvas.create_window((0, 0), window=self.card_inner, anchor="nw")
         self.card_inner.bind("<Configure>", lambda _event: self.card_canvas.configure(scrollregion=self.card_canvas.bbox("all")))
-        self.card_canvas.bind("<Configure>", lambda event: self.card_canvas.itemconfigure(self.card_window, width=event.width))
+        self.card_canvas.bind("<Configure>", self._resize_cards)
 
         pagination = ttk.Frame(body)
         pagination.grid(row=1, column=0, pady=(8, 0))
@@ -377,9 +428,14 @@ class GameCatalogApp(tk.Tk):
         self.count_label.pack(side="left")
         ttk.Button(footer, text="削除", command=self.delete_game).pack(side="right", padx=(8, 0))
         ttk.Button(footer, text="編集", command=self.edit_game).pack(side="right", padx=(8, 0))
-        ttk.Button(footer, text="CSV一括登録", command=self.import_csv).pack(side="right", padx=(8, 0))
-        ttk.Button(footer, text="CSVエクスポート", command=self.export_csv).pack(side="right", padx=(8, 0))
-        ttk.Button(footer, text="CSVテンプレート", command=self.export_csv_template).pack(side="right", padx=(8, 0))
+        csv_button = ttk.Menubutton(footer, text="CSV...")
+        csv_menu = tk.Menu(csv_button, tearoff=False)
+        csv_menu.add_command(label="CSV一括登録", command=self.import_csv)
+        csv_menu.add_command(label="CSV再取り込み（発売元・発売年）", command=lambda: self.import_csv(update_existing=True))
+        csv_menu.add_command(label="CSVエクスポート", command=self.export_csv)
+        csv_menu.add_command(label="CSVテンプレート", command=self.export_csv_template)
+        csv_button.configure(menu=csv_menu)
+        csv_button.pack(side="right", padx=(8, 0))
         ttk.Button(footer, text="ゲームを追加", command=self.add_game).pack(side="right")
         self.bind("<Control-n>", lambda _event: self.add_game())
         self.bind("<Control-f>", lambda _event: search.focus_set())
@@ -394,10 +450,11 @@ class GameCatalogApp(tk.Tk):
             self.current_page = 0
         self.current_page = min(max(self.current_page, 0), max(page_count - 1, 0))
         start = self.current_page * self.PAGE_SIZE
-        page_rows = rows[start:start + self.PAGE_SIZE]
-        for game in page_rows:
+        self.page_games = rows[start:start + self.PAGE_SIZE]
+        for game in self.page_games:
             self.tree.insert("", "end", iid=str(game["id"]), values=tuple(game[c[0]] or "" for c in self.COLUMNS))
-        self._render_cards(page_rows)
+        if self.view_var.get() == "cards":
+            self._render_cards(self.page_games)
         self.count_label.configure(text=f"{len(rows)} 件")
         self.page_label.configure(text=f"{self.current_page + 1 if page_count else 0} / {page_count} ページ")
         self.previous_button.configure(state="normal" if self.current_page > 0 else "disabled")
@@ -513,21 +570,39 @@ class GameCatalogApp(tk.Tk):
             self.results.rowconfigure(0, weight=1)
             self.card_canvas.grid(row=0, column=0, sticky="nsew")
             self.card_scroll.grid(row=0, column=1, sticky="ns")
+            self._render_cards(self.page_games)
         else:
             self.card_canvas.grid_remove()
             self.card_scroll.grid_remove()
             self.tree.grid()
             self.tree_scroll.grid()
+            self._clear_cards()
 
-    def _render_cards(self, games: list[sqlite3.Row]) -> None:
+    def _clear_cards(self) -> None:
         for child in self.card_inner.winfo_children():
             child.destroy()
         self.image_refs.clear()
-        columns = max(1, min(4, self.card_canvas.winfo_width() // 210))
-        for index, game in enumerate(games):
+        self.card_columns = 0
+
+    def _resize_cards(self, event: tk.Event) -> None:
+        self.card_canvas.itemconfigure(self.card_window, width=event.width)
+        self._layout_cards(event.width)
+
+    def _layout_cards(self, width: int) -> None:
+        columns = max(1, min(4, width // 210))
+        if columns == self.card_columns:
+            return
+        self.card_columns = columns
+        for column in range(4):
+            self.card_inner.columnconfigure(column, weight=1 if column < columns else 0)
+        for index, card in enumerate(self.card_inner.winfo_children()):
+            card.grid_configure(row=index // columns, column=index % columns)
+
+    def _render_cards(self, games: list[sqlite3.Row]) -> None:
+        self._clear_cards()
+        for game in games:
             card = ttk.Frame(self.card_inner, relief="ridge", padding=8)
-            card.grid(row=index // columns, column=index % columns, sticky="nsew", padx=6, pady=6)
-            self.card_inner.columnconfigure(index % columns, weight=1)
+            card.grid(sticky="nsew", padx=6, pady=6)
             image = self._load_thumbnail(game["image_path"] or "")
             if image:
                 image_label = ttk.Label(card, image=image)
@@ -549,8 +624,9 @@ class GameCatalogApp(tk.Tk):
             ) if x)
             if race:
                 ttk.Label(card, text=race, justify="center").pack(fill="x", pady=(4, 0))
-            for widget in (card, image_label, title_label):
+            for widget in (card, *card.winfo_children()):
                 widget.bind("<Button-1>", lambda _event, gid=str(game["id"]): self._select_game(gid))
+        self._layout_cards(self.card_canvas.winfo_width())
 
     @staticmethod
     def _load_thumbnail(path: str) -> tk.PhotoImage | None:
@@ -640,7 +716,7 @@ class GameCatalogApp(tk.Tk):
             return
         messagebox.showinfo("エクスポートしました", f"{len(games)}件をCSVに保存しました。", parent=self)
 
-    def import_csv(self) -> None:
+    def import_csv(self, update_existing: bool = False) -> None:
         path = filedialog.askopenfilename(
             parent=self,
             title="登録するCSVを選択",
@@ -669,8 +745,16 @@ class GameCatalogApp(tk.Tk):
         if "title" not in header_map:
             messagebox.showerror("CSV形式を確認", "CSVに「タイトル」または title 列が必要です。テンプレートを使ってください。", parent=self)
             return
+        if update_existing and ("platform" not in header_map or not {"publisher", "release_year"} & header_map.keys()):
+            messagebox.showerror(
+                "CSV形式を確認",
+                "再取り込みには「機種」列と、「発売元」または「発売年」列が必要です。",
+                parent=self,
+            )
+            return
 
         games: list[dict[str, str]] = []
+        game_lines: list[int] = []
         errors: list[str] = []
         for line, row in enumerate(rows, start=2):
             if not any(isinstance(value, str) and value.strip() for value in row.values()):
@@ -685,24 +769,22 @@ class GameCatalogApp(tk.Tk):
             if not game["title"]:
                 errors.append(f"{line}行目: タイトルが空です")
                 continue
-            score = game["reader_race_score"]
-            if score and not re.fullmatch(r"[0-9](?:\.[0-9]{1,4})?", score):
-                errors.append(f"{line}行目: スコアは整数または小数点以下1〜4桁、最大9.9999で入力してください")
-                continue
-            rank = game["reader_race_rank"]
-            if rank and (not rank.isdecimal() or int(rank) < 1):
-                errors.append(f"{line}行目: 順位は1以上の整数で入力してください")
-                continue
-            if game["genre"] and game["genre"] not in GENRES:
-                errors.append(f"{line}行目: ジャンル「{game['genre']}」は選択肢にありません")
+            if update_existing and not game["platform"]:
+                errors.append(f"{line}行目: 機種が空です")
                 continue
             if game["platform"] and game["platform"] not in PLATFORM_OPTIONS:
                 errors.append(f"{line}行目: 機種「{game['platform']}」は選択肢にありません")
                 continue
+            if not update_existing:
+                error = validate_csv_game(game)
+                if error:
+                    errors.append(f"{line}行目: {error}")
+                    continue
             image_path = game["image_path"]
             if image_path and not Path(image_path).is_absolute():
                 game["image_path"] = str((Path(path).resolve().parent / image_path).resolve())
             games.append(game)
+            game_lines.append(line)
 
         if errors:
             preview = "\n".join(errors[:10])
@@ -716,15 +798,30 @@ class GameCatalogApp(tk.Tk):
         if not games:
             messagebox.showinfo("登録対象なし", "CSVに登録できるデータ行がありません。", parent=self)
             return
-        if not messagebox.askyesno("一括登録の確認", f"{len(games)}件をカタログに追加しますか？", parent=self):
+        if update_existing:
+            confirmation = (
+                f"{len(games)}件を再取り込みしますか？\n\n"
+                "タイトルと機種が一致する作品は、空でない発売元・発売年だけを更新します。"
+                "一致しない作品は新規登録します。"
+            )
+        else:
+            confirmation = f"{len(games)}件をカタログに追加しますか？"
+        if not messagebox.askyesno("取り込みの確認", confirmation, parent=self):
             return
         try:
-            self.db.insert_many(games)
-        except sqlite3.Error as error:
-            messagebox.showerror("登録エラー", f"CSVを登録できませんでした。\n{error}", parent=self)
+            if update_existing:
+                updated, inserted, unchanged = self.db.update_or_insert_many(list(zip(game_lines, games)))
+            else:
+                self.db.insert_many(games)
+        except (sqlite3.Error, ValueError) as error:
+            messagebox.showerror("登録エラー", f"CSVを取り込めませんでした。変更はありません。\n{error}", parent=self)
             return
         self.refresh()
-        messagebox.showinfo("登録しました", f"{len(games)}件を登録しました。", parent=self)
+        if update_existing:
+            result = f"更新: {updated}件\n新規登録: {inserted}件\n更新項目なし: {unchanged}件"
+        else:
+            result = f"{len(games)}件を登録しました。"
+        messagebox.showinfo("取り込みました", result, parent=self)
 
     def edit_game(self) -> None:
         game = self._selected_game()
