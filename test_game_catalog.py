@@ -1,6 +1,9 @@
 import csv
+import json
+import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -305,6 +308,86 @@ class CsvUpdateTests(unittest.TestCase):
                 GameCatalogApp.import_csv(app)
         showerror.assert_not_called()
         self.assertEqual(len(self.db.list_games()), 2)
+
+
+class BackupTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.path = Path(self.directory.name)
+        self.db = CatalogDB(self.path / "games.db")
+        self.addCleanup(self.db.connection.close)
+        game = {key: "" for key, _label in CSV_FIELDS}
+        game.update(title="元の作品", platform="ドリームキャスト", image_path="cover.png", notes="メモ")
+        self.db.save(game)
+        self.db.set_setting("visible_columns", json.dumps(["title", "platform"]))
+
+    def test_backup_and_restore_games_and_settings(self):
+        backup = self.path / "backup.db"
+        self.db.backup_to(backup)
+        with closing(sqlite3.connect(backup)) as copied:
+            self.assertEqual(copied.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+            self.assertEqual(copied.execute("SELECT title, image_path FROM games").fetchone(), ("元の作品", "cover.png"))
+        self.db.delete(self.db.list_games()[0]["id"])
+        self.db.set_setting("visible_columns", json.dumps(["publisher"]))
+        self.db.restore_from(backup)
+        self.assertEqual(self.db.list_games()[0]["notes"], "メモ")
+        self.assertEqual(json.loads(self.db.get_setting("visible_columns")), ["title", "platform"])
+        with closing(sqlite3.connect(self.path / "games.db")) as reopened:
+            self.assertEqual(reopened.execute("SELECT title FROM games").fetchone()[0], "元の作品")
+
+    def test_cannot_use_current_database_as_backup_or_restore(self):
+        current = self.path / "games.db"
+        for operation in (self.db.backup_to, self.db.restore_from):
+            with self.subTest(operation=operation), self.assertRaises(ValueError):
+                operation(current)
+        with self.assertRaises(ValueError):
+            self.db.backup_to(self.path / "games.db-wal")
+        self.assertEqual(self.db.list_games()[0]["title"], "元の作品")
+
+    def test_backup_captures_wal_data(self):
+        self.db.connection.execute("PRAGMA journal_mode=WAL")
+        self.db.set_setting("wal_test", "最新")
+        backup = self.path / "backup.db"
+        self.db.backup_to(backup)
+        with closing(sqlite3.connect(backup)) as copied:
+            row = copied.execute("SELECT value FROM app_settings WHERE key = 'wal_test'").fetchone()
+            self.assertEqual(row[0], "最新")
+        self.db.set_setting("wal_test", "変更後")
+        self.db.restore_from(backup)
+        self.assertEqual(self.db.get_setting("wal_test"), "最新")
+
+    def test_invalid_backups_do_not_change_live_data(self):
+        invalid = self.path / "invalid.db"
+        with closing(sqlite3.connect(invalid)) as connection:
+            connection.execute("CREATE TABLE unrelated (id INTEGER)")
+            connection.commit()
+        corrupt = self.path / "corrupt.db"
+        corrupt.write_bytes(b"not a database")
+        for path in (invalid, corrupt, self.path / "missing.db"):
+            with self.subTest(path=path), self.assertRaises((ValueError, sqlite3.Error)):
+                self.db.restore_from(path)
+            self.assertEqual(self.db.list_games()[0]["title"], "元の作品")
+            self.assertEqual(json.loads(self.db.get_setting("visible_columns")), ["title", "platform"])
+
+    def test_failed_backup_preserves_existing_file_and_cleans_temporary_file(self):
+        backup = self.path / "backup.db"
+        backup.write_bytes(b"previous backup")
+        before = set(self.path.iterdir())
+        with patch("game_catalog.os.replace", side_effect=OSError("write failed")):
+            with self.assertRaises(OSError):
+                self.db.backup_to(backup)
+        self.assertEqual(backup.read_bytes(), b"previous backup")
+        self.assertEqual(set(self.path.iterdir()), before)
+
+    def test_restore_cancelled_before_changes(self):
+        app = SimpleNamespace(db=self.db)
+        with patch("game_catalog.filedialog.askopenfilename", return_value=str(self.path / "backup.db")), \
+             patch("game_catalog.messagebox.askyesno", return_value=False), \
+             patch.object(self.db, "restore_from") as restore:
+            GameCatalogApp.restore_database(app)
+        restore.assert_not_called()
+        self.assertEqual(self.db.list_games()[0]["title"], "元の作品")
 
 
 if __name__ == "__main__":

@@ -6,6 +6,9 @@ import sqlite3
 import re
 import csv
 import json
+import os
+import tempfile
+from datetime import datetime
 from decimal import Decimal
 import tkinter as tk
 from pathlib import Path
@@ -188,6 +191,66 @@ class CatalogDB:
         )
         self.connection.commit()
 
+    def _check_backup_path(self, path: Path) -> None:
+        db_file = self.connection.execute("PRAGMA database_list").fetchone()[2]
+        if not db_file:
+            return
+        current = Path(db_file)
+        for protected in (current, *(Path(f"{current}{suffix}") for suffix in ("-wal", "-shm", "-journal"))):
+            if path.resolve() == protected.resolve() or (
+                path.exists() and protected.exists() and path.samefile(protected)
+            ):
+                raise ValueError("使用中のデータベースまたは関連ファイルは指定できません。")
+
+    def backup_to(self, path: Path) -> None:
+        self._check_backup_path(path)
+        if self.connection.in_transaction:
+            raise ValueError("データベースの処理中はバックアップできません。")
+        temp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".db", delete=False) as file:
+                temp_path = Path(file.name)
+            destination = sqlite3.connect(temp_path)
+            try:
+                self.connection.backup(destination)
+            finally:
+                destination.close()
+            os.replace(temp_path, path)
+        finally:
+            if temp_path is not None and temp_path.exists():
+                temp_path.unlink()
+
+    def restore_from(self, path: Path) -> None:
+        self._check_backup_path(path)
+        if self.connection.in_transaction:
+            raise ValueError("データベースの処理中は復元できません。")
+        source = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+        try:
+            source.execute("BEGIN")
+            check = source.execute("PRAGMA quick_check").fetchall()
+            if check != [("ok",)]:
+                raise ValueError("バックアップの整合性を確認できませんでした。")
+            tables = {row[0] for row in source.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            )}
+            required = {
+                "games": {"id", *(key for key, _label in CSV_FIELDS)},
+                "app_settings": {"key", "value"},
+            }
+            for table, columns in required.items():
+                if table not in tables:
+                    raise ValueError("ゲームカタログのバックアップではありません。")
+                table_info = source.execute(f"PRAGMA table_info({table})").fetchall()
+                present = {row[1] for row in table_info}
+                if not columns.issubset(present):
+                    raise ValueError("バックアップに必要な項目がありません。")
+                primary_key = "id" if table == "games" else "key"
+                if [row[1] for row in table_info if row[5]] != [primary_key]:
+                    raise ValueError("バックアップのテーブル構造が正しくありません。")
+            source.backup(self.connection)
+        finally:
+            source.close()
+
 
 class GameDialog(tk.Toplevel):
     FIELDS = [
@@ -317,20 +380,22 @@ class GameCatalogApp(tk.Tk):
         self.page_games: list[sqlite3.Row] = []
         self.card_columns = 0
         self.available_columns = tuple(key for key, _label, _width in self.COLUMNS if key != "image_path")
+        self.visible_columns = self._load_visible_columns()
+        self._build_ui()
+        self.image_refs: list[tk.PhotoImage] = []
+        self.refresh()
+        self.protocol("WM_DELETE_WINDOW", self._close)
+
+    def _load_visible_columns(self) -> tuple[str, ...]:
         try:
             saved_columns = json.loads(self.db.get_setting("visible_columns") or "null")
         except (json.JSONDecodeError, TypeError):
             saved_columns = None
         if isinstance(saved_columns, list):
-            self.visible_columns = tuple(key for key in self.available_columns if key in saved_columns)
+            visible_columns = tuple(key for key in self.available_columns if key in saved_columns)
         else:
-            self.visible_columns = self.available_columns
-        if not self.visible_columns:
-            self.visible_columns = self.available_columns
-        self._build_ui()
-        self.image_refs: list[tk.PhotoImage] = []
-        self.refresh()
-        self.protocol("WM_DELETE_WINDOW", self._close)
+            visible_columns = self.available_columns
+        return visible_columns or self.available_columns
 
     def _build_ui(self) -> None:
         self.columnconfigure(0, weight=1)
@@ -436,6 +501,12 @@ class GameCatalogApp(tk.Tk):
         csv_menu.add_command(label="CSVテンプレート", command=self.export_csv_template)
         csv_button.configure(menu=csv_menu)
         csv_button.pack(side="right", padx=(8, 0))
+        data_button = ttk.Menubutton(footer, text="データ...")
+        data_menu = tk.Menu(data_button, tearoff=False)
+        data_menu.add_command(label="バックアップを作成", command=self.backup_database)
+        data_menu.add_command(label="バックアップから復元", command=self.restore_database)
+        data_button.configure(menu=data_menu)
+        data_button.pack(side="right", padx=(8, 0))
         ttk.Button(footer, text="ゲームを追加", command=self.add_game).pack(side="right")
         self.bind("<Control-n>", lambda _event: self.add_game())
         self.bind("<Control-f>", lambda _event: search.focus_set())
@@ -671,6 +742,64 @@ class GameCatalogApp(tk.Tk):
         if dialog.result:
             self.db.save(dialog.result)
             self.refresh()
+
+    def backup_database(self) -> None:
+        path = filedialog.asksaveasfilename(
+            parent=self,
+            title="バックアップの保存先を選択",
+            defaultextension=".db",
+            initialfile=f"game_catalog_backup_{datetime.now():%Y%m%d_%H%M%S}.db",
+            filetypes=[("データベースファイル", "*.db")],
+        )
+        if not path:
+            return
+        try:
+            self.db.backup_to(Path(path))
+        except (OSError, sqlite3.Error, ValueError) as error:
+            messagebox.showerror("バックアップエラー", f"バックアップを作成できませんでした。\n{error}", parent=self)
+            return
+        messagebox.showinfo(
+            "バックアップ完了",
+            "ゲーム情報と表示設定を保存しました。\n画像ファイルは含まれないため、別途保存してください。",
+            parent=self,
+        )
+
+    def restore_database(self) -> None:
+        path = filedialog.askopenfilename(
+            parent=self,
+            title="復元するバックアップを選択",
+            filetypes=[("データベースファイル", "*.db"), ("すべてのファイル", "*.*")],
+        )
+        if not path:
+            return
+        if not messagebox.askyesno(
+            "復元の確認",
+            "現在のゲーム情報と表示設定がバックアップの内容に置き換わります。復元しますか？\n\n"
+            "画像ファイルは復元されません。現在のデータが必要な場合は先にバックアップしてください。",
+            parent=self,
+        ):
+            return
+        try:
+            self.db.restore_from(Path(path))
+        except (OSError, sqlite3.Error, ValueError) as error:
+            messagebox.showerror("復元エラー", f"バックアップを復元できませんでした。\n{error}", parent=self)
+            return
+        self.visible_columns = self._load_visible_columns()
+        self.tree.configure(displaycolumns=self.visible_columns)
+        selection = self.tree.selection()
+        if selection:
+            self.tree.selection_remove(*selection)
+        self.search_var.set("")
+        self.search_committed = ""
+        self.genre_filter.set("すべて")
+        self.platform_filter.set("すべて")
+        self.year_filter.set("すべて")
+        self.refresh(reset_page=True)
+        messagebox.showinfo(
+            "復元完了",
+            "ゲーム情報と表示設定を復元しました。\n画像を表示するには、元のパスに画像ファイルが必要です。",
+            parent=self,
+        )
 
     def export_csv_template(self) -> None:
         path = filedialog.asksaveasfilename(
